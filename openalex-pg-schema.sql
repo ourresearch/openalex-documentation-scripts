@@ -87,7 +87,8 @@ CREATE TABLE openalex.topics (
     wikipedia_id text,
     works_count integer,
     cited_by_count integer,
-    updated_date timestamp without time zone
+    updated_date timestamp without time zone,
+    siblings json
 );
 
 --
@@ -400,7 +401,7 @@ CREATE TABLE openalex.works_authorships (
     author_position text,
     author_id text,
     institution_id text,
-    raw_affiliation_string text
+    raw_affiliation_strings json
 );
 
 

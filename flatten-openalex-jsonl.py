@@ -12,6 +12,28 @@ if not os.path.exists(CSV_DIR):
 
 FILES_PER_ENTITY = int(os.environ.get('OPENALEX_DEMO_FILES_PER_ENTITY', '0'))
 
+
+def entity_files(entity):
+    """JSON Lines files for one entity type.
+
+    Since the 2025-11-12 release the bucket keeps JSON Lines under data/jsonl/<entity>/
+    (synced with `aws s3 sync "s3://openalex/data/jsonl" "openalex-snapshot/data/jsonl" --no-sign-request`);
+    older copies used data/<entity>/. Either layout works.
+    """
+    for pattern in (('data', 'jsonl', entity, '*', '*.gz'), ('data', entity, '*', '*.gz')):
+        files = sorted(glob.glob(os.path.join(SNAPSHOT_DIR, *pattern)))
+        if files:
+            return files
+    print(f'no {entity} files under {SNAPSHOT_DIR}/data/jsonl/{entity}/ or {SNAPSHOT_DIR}/data/{entity}/')
+    return []
+
+
+class DictWriter(csv.DictWriter):
+    """csv.DictWriter that skips fields the snapshot added after this script was written."""
+    def __init__(self, f, fieldnames, **kwargs):
+        kwargs.setdefault('extrasaction', 'ignore')
+        super().__init__(f, fieldnames, **kwargs)
+
 csv_files = {
     'authors': {
         'authors': {
@@ -192,7 +214,7 @@ csv_files = {
             'name': os.path.join(CSV_DIR, 'works_authorships.csv.gz'),
             'columns': [
                 'work_id', 'author_position', 'author_id', 'institution_id',
-                'raw_affiliation_string'
+                'raw_affiliation_strings'
             ]
         },
         'biblio': {
@@ -259,23 +281,22 @@ def flatten_authors():
             gzip.open(file_spec['counts_by_year']['name'], 'wt',
                       encoding='utf-8') as counts_by_year_csv:
 
-        authors_writer = csv.DictWriter(
+        authors_writer = DictWriter(
             authors_csv, fieldnames=file_spec['authors']['columns'],
             extrasaction='ignore'
         )
         authors_writer.writeheader()
 
-        ids_writer = csv.DictWriter(ids_csv,
+        ids_writer = DictWriter(ids_csv,
                                     fieldnames=file_spec['ids']['columns'])
         ids_writer.writeheader()
 
-        counts_by_year_writer = csv.DictWriter(counts_by_year_csv, fieldnames=
+        counts_by_year_writer = DictWriter(counts_by_year_csv, fieldnames=
         file_spec['counts_by_year']['columns'])
         counts_by_year_writer.writeheader()
 
         files_done = 0
-        for jsonl_file_name in glob.glob(
-                os.path.join(SNAPSHOT_DIR, 'data', 'authors', '*', '*.gz')):
+        for jsonl_file_name in entity_files('authors'):
             print(jsonl_file_name)
             with gzip.open(jsonl_file_name, 'r') as authors_jsonl:
                 for author_json in authors_jsonl:
@@ -291,9 +312,12 @@ def flatten_authors():
                     author['display_name_alternatives'] = json.dumps(
                         author.get('display_name_alternatives'),
                         ensure_ascii=False)
+                    # last_known_institution became the list last_known_institutions in 2024;
+                    # this column keeps the first one
                     author['last_known_institution'] = (
-                                author.get('last_known_institution') or {}).get(
-                        'id')
+                        author.get('last_known_institution') or
+                        next(iter(author.get('last_known_institutions') or []), None) or
+                        {}).get('id')
                     authors_writer.writerow(author)
 
                     # ids
@@ -314,35 +338,34 @@ def flatten_authors():
 def flatten_topics():
     with gzip.open(csv_files['topics']['topics']['name'], 'wt',
                    encoding='utf-8') as topics_csv:
-        topics_writer = csv.DictWriter(topics_csv,
+        topics_writer = DictWriter(topics_csv,
                                        fieldnames=csv_files['topics']['topics'][
                                            'columns'])
         topics_writer.writeheader()
 
         seen_topic_ids = set()
         files_done = 0
-        for jsonl_file_name in glob.glob(
-                os.path.join(SNAPSHOT_DIR, 'data', 'topics', '*', '*.gz')):
+        for jsonl_file_name in entity_files('topics'):
             print(jsonl_file_name)
             with gzip.open(jsonl_file_name, 'r') as topics_jsonl:
                 for line in topics_jsonl:
                     if not line.strip():
                         continue
                     topic = json.loads(line)
-                    topic['keywords'] = '; '.join(topic.get('keywords', ''))
+                    topic['keywords'] = '; '.join(
+                        k.get('display_name', '') if isinstance(k, dict) else k
+                        for k in (topic.get('keywords') or []))
                     if not (
                     topic_id := topic.get('id')) or topic_id in seen_topic_ids:
                         continue
                     seen_topic_ids.add(topic_id)
                     for key in ('subfield', 'field', 'domain'):
-                        topic[f'{key}_id'] = topic[key]['id']
-                        topic[f'{key}_display_name'] = topic[key]['display_name']
-                        del topic[key]
-                    topic['updated_date'] = topic['updated']
-                    del topic['updated']
-                    topic['wikipedia_id'] = topic['ids'].get('wikipedia')
-                    del topic['ids']
-                    del topic['created_date']
+                        topic[f'{key}_id'] = (topic.get(key) or {}).get('id')
+                        topic[f'{key}_display_name'] = (topic.get(key) or {}).get('display_name')
+                    topic['updated_date'] = topic.get('updated_date', topic.get('updated'))
+                    topic['wikipedia_id'] = (topic.get('ids') or {}).get('wikipedia')
+                    topic['siblings'] = json.dumps(
+                        [sib.get('id') for sib in topic.get('siblings') or []])
                     topics_writer.writerow(topic)
             files_done += 1
             if FILES_PER_ENTITY and files_done >= FILES_PER_ENTITY:
@@ -361,27 +384,27 @@ def flatten_concepts():
             gzip.open(csv_files['concepts']['related_concepts']['name'], 'wt',
                       encoding='utf-8') as related_concepts_csv:
 
-        concepts_writer = csv.DictWriter(
+        concepts_writer = DictWriter(
             concepts_csv,
             fieldnames=csv_files['concepts']['concepts']['columns'],
             extrasaction='ignore'
         )
         concepts_writer.writeheader()
 
-        ancestors_writer = csv.DictWriter(ancestors_csv, fieldnames=
+        ancestors_writer = DictWriter(ancestors_csv, fieldnames=
         csv_files['concepts']['ancestors']['columns'])
         ancestors_writer.writeheader()
 
-        counts_by_year_writer = csv.DictWriter(counts_by_year_csv, fieldnames=
+        counts_by_year_writer = DictWriter(counts_by_year_csv, fieldnames=
         csv_files['concepts']['counts_by_year']['columns'])
         counts_by_year_writer.writeheader()
 
-        ids_writer = csv.DictWriter(ids_csv,
+        ids_writer = DictWriter(ids_csv,
                                     fieldnames=csv_files['concepts']['ids'][
                                         'columns'])
         ids_writer.writeheader()
 
-        related_concepts_writer = csv.DictWriter(related_concepts_csv,
+        related_concepts_writer = DictWriter(related_concepts_csv,
                                                  fieldnames=
                                                  csv_files['concepts'][
                                                      'related_concepts'][
@@ -391,8 +414,7 @@ def flatten_concepts():
         seen_concept_ids = set()
 
         files_done = 0
-        for jsonl_file_name in glob.glob(
-                os.path.join(SNAPSHOT_DIR, 'data', 'concepts', '*', '*.gz')):
+        for jsonl_file_name in entity_files('concepts'):
             print(jsonl_file_name)
             with gzip.open(jsonl_file_name, 'r') as concepts_jsonl:
                 for concept_json in concepts_jsonl:
@@ -458,36 +480,34 @@ def flatten_institutions():
             gzip.open(file_spec['counts_by_year']['name'], 'wt',
                       encoding='utf-8') as counts_by_year_csv:
 
-        institutions_writer = csv.DictWriter(
+        institutions_writer = DictWriter(
             institutions_csv, fieldnames=file_spec['institutions']['columns'],
             extrasaction='ignore'
         )
         institutions_writer.writeheader()
 
-        ids_writer = csv.DictWriter(ids_csv,
+        ids_writer = DictWriter(ids_csv,
                                     fieldnames=file_spec['ids']['columns'])
         ids_writer.writeheader()
 
-        geo_writer = csv.DictWriter(geo_csv,
+        geo_writer = DictWriter(geo_csv,
                                     fieldnames=file_spec['geo']['columns'])
         geo_writer.writeheader()
 
-        associated_institutions_writer = csv.DictWriter(
+        associated_institutions_writer = DictWriter(
             associated_institutions_csv,
             fieldnames=file_spec['associated_institutions']['columns']
         )
         associated_institutions_writer.writeheader()
 
-        counts_by_year_writer = csv.DictWriter(counts_by_year_csv, fieldnames=
+        counts_by_year_writer = DictWriter(counts_by_year_csv, fieldnames=
         file_spec['counts_by_year']['columns'])
         counts_by_year_writer.writeheader()
 
         seen_institution_ids = set()
 
         files_done = 0
-        for jsonl_file_name in glob.glob(
-                os.path.join(SNAPSHOT_DIR, 'data', 'institutions', '*',
-                             '*.gz')):
+        for jsonl_file_name in entity_files('institutions'):
             print(jsonl_file_name)
             with gzip.open(jsonl_file_name, 'r') as institutions_jsonl:
                 for institution_json in institutions_jsonl:
@@ -556,18 +576,18 @@ def flatten_publishers():
             gzip.open(csv_files['publishers']['ids']['name'], 'wt',
                       encoding='utf-8') as ids_csv:
 
-        publishers_writer = csv.DictWriter(
+        publishers_writer = DictWriter(
             publishers_csv,
             fieldnames=csv_files['publishers']['publishers']['columns'],
             extrasaction='ignore'
         )
         publishers_writer.writeheader()
 
-        counts_by_year_writer = csv.DictWriter(counts_by_year_csv, fieldnames=
+        counts_by_year_writer = DictWriter(counts_by_year_csv, fieldnames=
         csv_files['publishers']['counts_by_year']['columns'])
         counts_by_year_writer.writeheader()
 
-        ids_writer = csv.DictWriter(ids_csv,
+        ids_writer = DictWriter(ids_csv,
                                     fieldnames=csv_files['publishers']['ids'][
                                         'columns'])
         ids_writer.writeheader()
@@ -575,8 +595,7 @@ def flatten_publishers():
         seen_publisher_ids = set()
 
         files_done = 0
-        for jsonl_file_name in glob.glob(
-                os.path.join(SNAPSHOT_DIR, 'data', 'publishers', '*', '*.gz')):
+        for jsonl_file_name in entity_files('publishers'):
             print(jsonl_file_name)
             with gzip.open(jsonl_file_name, 'r') as concepts_jsonl:
                 for publisher_json in concepts_jsonl:
@@ -620,26 +639,25 @@ def flatten_sources():
             gzip.open(csv_files['sources']['counts_by_year']['name'], 'wt',
                       encoding='utf-8') as counts_by_year_csv:
 
-        sources_writer = csv.DictWriter(
+        sources_writer = DictWriter(
             sources_csv, fieldnames=csv_files['sources']['sources']['columns'],
             extrasaction='ignore'
         )
         sources_writer.writeheader()
 
-        ids_writer = csv.DictWriter(ids_csv,
+        ids_writer = DictWriter(ids_csv,
                                     fieldnames=csv_files['sources']['ids'][
                                         'columns'])
         ids_writer.writeheader()
 
-        counts_by_year_writer = csv.DictWriter(counts_by_year_csv, fieldnames=
+        counts_by_year_writer = DictWriter(counts_by_year_csv, fieldnames=
         csv_files['sources']['counts_by_year']['columns'])
         counts_by_year_writer.writeheader()
 
         seen_source_ids = set()
 
         files_done = 0
-        for jsonl_file_name in glob.glob(
-                os.path.join(SNAPSHOT_DIR, 'data', 'sources', '*', '*.gz')):
+        for jsonl_file_name in entity_files('sources'):
             print(jsonl_file_name)
             with gzip.open(jsonl_file_name, 'r') as sources_jsonl:
                 for source_json in sources_jsonl:
@@ -655,6 +673,8 @@ def flatten_sources():
                     seen_source_ids.add(source_id)
 
                     source['issn'] = json.dumps(source.get('issn'))
+                    if 'publisher' not in source:
+                        source['publisher'] = source.get('host_organization_name')
                     sources_writer.writerow(source)
 
                     if source_ids := source.get('ids'):
@@ -728,8 +748,7 @@ def flatten_works():
                                                 file_spec['related_works'])
 
         files_done = 0
-        for jsonl_file_name in glob.glob(
-                os.path.join(SNAPSHOT_DIR, 'data', 'works', '*', '*.gz')):
+        for jsonl_file_name in entity_files('works'):
             print(jsonl_file_name)
             with gzip.open(jsonl_file_name, 'r') as works_jsonl:
                 for work_json in works_jsonl:
@@ -802,7 +821,7 @@ def flatten_works():
                         for authorship in authorships:
                             if author_id := authorship.get('author', {}).get(
                                     'id'):
-                                institutions = authorship.get('institutions')
+                                institutions = authorship.get('institutions') or []
                                 institution_ids = [i.get('id') for i in
                                                    institutions]
                                 institution_ids = [i for i in institution_ids if
@@ -816,8 +835,13 @@ def flatten_works():
                                             'author_position'),
                                         'author_id': author_id,
                                         'institution_id': institution_id,
-                                        'raw_affiliation_string': authorship.get(
-                                            'raw_affiliation_string'),
+                                        # a JSON list; the single raw_affiliation_string field was
+                                        # removed from the data in 2024
+                                        'raw_affiliation_strings': json.dumps(
+                                            authorship.get('raw_affiliation_strings') or
+                                            ([authorship['raw_affiliation_string']]
+                                             if authorship.get('raw_affiliation_string') else []),
+                                            ensure_ascii=False),
                                     })
 
                     # biblio
@@ -826,7 +850,7 @@ def flatten_works():
                         biblio_writer.writerow(biblio)
 
                     # topics
-                    for topic in work.get('topics', []):
+                    for topic in work.get('topics') or []:
                         if topic_id := topic.get('id'):
                             topics_writer.writerow({
                                 'work_id': work_id,
@@ -835,7 +859,7 @@ def flatten_works():
                             })
 
                     # concepts
-                    for concept in work.get('concepts'):
+                    for concept in work.get('concepts') or []:
                         if concept_id := concept.get('id'):
                             concepts_writer.writerow({
                                 'work_id': work_id,
@@ -849,7 +873,7 @@ def flatten_works():
                         ids_writer.writerow(ids)
 
                     # mesh
-                    for mesh in work.get('mesh'):
+                    for mesh in work.get('mesh') or []:
                         mesh['work_id'] = work_id
                         mesh_writer.writerow(mesh)
 
@@ -859,7 +883,7 @@ def flatten_works():
                         open_access_writer.writerow(open_access)
 
                     # referenced_works
-                    for referenced_work in work.get('referenced_works'):
+                    for referenced_work in work.get('referenced_works') or []:
                         if referenced_work:
                             referenced_works_writer.writerow({
                                 'work_id': work_id,
@@ -867,7 +891,7 @@ def flatten_works():
                             })
 
                     # related_works
-                    for related_work in work.get('related_works'):
+                    for related_work in work.get('related_works') or []:
                         if related_work:
                             related_works_writer.writerow({
                                 'work_id': work_id,
@@ -880,7 +904,7 @@ def flatten_works():
 
 
 def init_dict_writer(csv_file, file_spec, **kwargs):
-    writer = csv.DictWriter(
+    writer = DictWriter(
         csv_file, fieldnames=file_spec['columns'], **kwargs
     )
     writer.writeheader()
